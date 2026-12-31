@@ -77,11 +77,11 @@ export class Geocoder{
     this.providerUsage = new Map();
   }
 
-  async encode(address) {
+  encode(address) {
     return this.doTillDone("encode", (geocoder, config) => this.getCoordinates(geocoder, address, config.apikey, config));
   }
 
-  async decode({ latitude, latatitude, longitude }) {
+  decode({ latitude, latatitude, longitude }) {
     const resolvedLatitude = latitude ?? latatitude;
     return this.doTillDone("decode", (geocoder, config) => this.getAddress(geocoder, { latitude: resolvedLatitude, longitude }, config.apikey, config));
   }
@@ -139,24 +139,28 @@ export class Geocoder{
     };
   }
 
+  handleGeocoderError(e, config, name) {
+    warn(`Geocoder ["${name}"] error:`, e);
+    if (this.isQuotaExceeded(config) && config?.quota?.onExceeded === 'error') {
+      throw e;
+    }
+    if (!this.policy.continueOnError) {
+      throw e;
+    }
+  }
+
   async doTillDone(operation, doAction) {
     for (const config of this.getProviders(operation)) {
       const { name } = config;
       try {
         const geocoder = Geocoders[name];
         if (!geocoder) {continue;}
-        if (typeof geocoder.canCall === "function" && !(await geocoder.canCall(config))) {continue;}
+        if (typeof geocoder.canCall === 'function' && !(await geocoder.canCall(config))) {continue;}
         const result = await doAction(geocoder, config);
         this.registerUsage(config);
         return result;
       } catch (e) {
-        warn(`Geocoder ["${name}"] error:`, e);
-        if (this.isQuotaExceeded(config) && config?.quota?.onExceeded === "error") {
-          throw e;
-        }
-        if (!this.policy.continueOnError) {
-          throw e;
-        }
+        this.handleGeocoderError(e, config, name);
       }
     }
     return null;
@@ -177,6 +181,15 @@ export class Geocoder{
     return result;
   }
 
+  handleGetInfoError(error, attempt, requestOptions) {
+    const status = error?.response?.status;
+    const canRetry = attempt < requestOptions.retries && (shouldRetryStatus(status, requestOptions.retryOnStatuses) || Boolean(error?.request));
+    if (canRetry) {return true;}
+    if (error.response) {throw new Error('httpError', { cause: error });}
+    if (error.request) {throw new Error('noResponseReceived', { cause: error });}
+    throw new Error('requestSetupError', { cause: error });
+  }
+
   async getInfo(url, providerConfig, options = {}) {
     const requestOptions = this.buildRequestOptions(providerConfig, options);
     for (let attempt = 0; attempt <= requestOptions.retries; attempt++) {
@@ -184,20 +197,15 @@ export class Geocoder{
         const response = await axios.get(url, requestOptions.axiosOptions);
         return response.data;
       } catch (error) {
-        const status = error?.response?.status;
-        const canRetry =
-          attempt < requestOptions.retries &&
-          (shouldRetryStatus(status, requestOptions.retryOnStatuses) || Boolean(error?.request));
-        if (canRetry) {
+        if (this.handleGetInfoError(error, attempt, requestOptions)) {
           await delay(requestOptions.retryDelayMs);
           continue;
         }
-        if (error.response) {throw new Error("httpError");}
-        if (error.request) {throw new Error("noResponseReceived");}
-        throw new Error("requestSetupError");
       }
     }
+    return undefined;
   }
+
 
   async getAddress(config,{latitude, longitude}, apikey, providerConfig){
     const url = config.addressInfoURL.replace('{latitude}', latitude).replace('{longitude}', longitude).replace('{apikey}', apikey).replace('{language}', this.language);
@@ -242,7 +250,7 @@ export const Geocoders = {
   OpenStreetMap: {
     addressInfoURL: `https://nominatim.openstreetmap.org/reverse?lat={latitude}&lon={longitude}&format=json&accept-language={language}`,
     coordinatesInfoURL: `https://nominatim.openstreetmap.org/search?q={address}&format=json&accept-language={language}`,
-    canonize: async (data) => {
+    canonize: (data) => {
       const newData = { ...data, latitude: data.lat, longitude: data.lon };
       delete newData.lat;
       delete newData.lon;
@@ -257,11 +265,18 @@ export const Geocoders = {
   GoogleMaps: {
     addressInfoURL: `https://maps.googleapis.com/maps/api/geocode/json?latlng={latitude},{longitude}&key={apikey}&language={language}`,
     coordinatesInfoURL: `https://maps.googleapis.com/maps/api/geocode/json?address={address}&key={apikey}&language={language}`,
-    canCall: async (config) => !config.billingAccountID || Boolean(config.apikey),
-    canonize: async (data, rawData) => {
-      if (rawData?.status === 'OVER_QUERY_LIMIT') {throw new Error("googleMapsOverQueryLimit");}
-      if (rawData?.status && rawData.status !== 'OK') {throw new Error("googleMapsRequestFailed");}
-      const newData = { ...data, latitude: data.geometry?.location?.lat, longitude: data.geometry?.location?.lng };
+    canCall: (config) => !config.billingAccountID || Boolean(config.apikey),
+    canonize: (data, rawData) => {
+      if (rawData) {
+        if (rawData.status === 'OVER_QUERY_LIMIT') {throw new Error("googleMapsOverQueryLimit");}
+        if (rawData.status && rawData.status !== 'OK') {throw new Error("googleMapsRequestFailed");}
+      }
+      let latitude, longitude;
+      if (data.geometry && data.geometry.location) {
+        latitude = data.geometry.location.lat;
+        longitude = data.geometry.location.lng;
+      }
+      const newData = { ...data, latitude, longitude };
       if (newData.formatted_address) {
         newData.address = newData.formatted_address;
         delete newData.formatted_address;
